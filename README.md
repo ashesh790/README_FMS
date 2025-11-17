@@ -295,6 +295,210 @@ The system uses a **React Query Builder (RQB)** compatible JSONLogic format for 
 **Key Fields**:
 - `id`, `title`, `sku`, `price`
 
+**ParquetProductVariantSearchFields Execution Flowchart**:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ 1. Filter Request Received                                      │
+│    - Entity: productVariants                                    │
+│    - Filter: JSONLogic format                                   │
+│    - Columns: Requested output fields                            │
+│    - Store: Store identifier                                     │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 2. Parse Filter & Identify Required Entities                    │
+│    - Extract field names from JSONLogic filter                  │
+│    - Identify referenced entities:                              │
+│      • productVariants.* (base entity)                          │
+│      • products.* (if referenced in filter/columns)              │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 3. Resolve Join Dependencies                                    │
+│    - Check if products entity is needed                         │
+│    - If products.* fields referenced:                           │
+│      → Add products to required entities                        │
+│    - Final entities: {productVariants, products}                │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 4. Load Base Entity (productVariants)                           │
+│    - S3 Path: s3://{bucket}/productVariants.{store}.parquet     │
+│    - Load schema: polars_schemas.get_schema(PRODUCT_VARIANTS)    │
+│    - Scan Parquet: pl.scan_parquet(path, schema=schema)         │
+│    - Prefix columns: "productVariants.id",                      │
+│                     "productVariants.title",                    │
+│                     "productVariants.sku",                       │
+│                     "productVariants.price", etc.               │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 5. Join Products (if needed)                                   │
+│    ┌────────────────────────────────────────────────────────┐  │
+│    │ Join Configuration:                                    │  │
+│    │ - left_on: "productVariants.product_id"              │  │
+│    │ - right_on: "products.id"                             │  │
+│    │ - how: "left"                                          │  │
+│    │ - table: ParquetEntity.PRODUCTS                        │  │
+│    └────────────────────────────────────────────────────────┘  │
+│    │                                                           │
+│    ├─→ Load products.parquet from S3                         │
+│    ├─→ Apply schema validation                                │
+│    ├─→ Prefix all columns: "products.*"                      │
+│    ├─→ Perform LEFT JOIN                                      │
+│    └─→ Result: Combined dataframe with both entities          │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 6. Convert JSONLogic to Polars Expression                       │
+│    ┌────────────────────────────────────────────────────────┐  │
+│    │ Example Filter:                                        │  │
+│    │ {                                                      │  │
+│    │   "combinator": "and",                                │  │
+│    │   "rules": [                                           │  │
+│    │     {"field": "productVariants.price",                │  │
+│    │      "operator": ">", "value": 50},                   │  │
+│    │     {"field": "products.title",                       │  │
+│    │      "operator": "contains", "value": "snowboard"}    │  │
+│    │   ]                                                    │  │
+│    │ }                                                      │  │
+│    └────────────────────────────────────────────────────────┘  │
+│    │                                                           │
+│    ├─→ Parse JSONLogic recursively                            │
+│    ├─→ Convert each rule to Polars expression:                │
+│    │   • productVariants.price > 50                          │
+│    │   • products.title.str.contains("snowboard")             │
+│    ├─→ Combine with AND/OR logic                              │
+│    └─→ Final expression: (price > 50) & (title contains ...) │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 7. Apply Filter Expression                                      │
+│    - df = df.filter(polars_expression)                         │
+│    - Filter rows matching all conditions                       │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 8. Deduplicate Results                                          │
+│    - df = df.unique(subset=["productVariants.id"])             │
+│    - Ensure one row per variant                                │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 9. Apply Limit (if specified)                                  │
+│    - df = df.limit(limit)  # Optional                          │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 10. Select Requested Columns                                   │
+│     - Ensure columns are prefixed correctly                    │
+│     - df = df.select(columns)                                 │
+│     - Example: ["productVariants.id",                          │
+│                 "productVariants.title",                        │
+│                 "productVariants.price",                        │
+│                 "products.title"]                               │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 11. Optimize Query Plan                                         │
+│     - plan = df.explain(optimized=True)                        │
+│     - Polars optimizes:                                        │
+│       • Predicate pushdown                                     │
+│       • Projection pushdown                                    │
+│       • Join reordering                                        │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 12. Execute Query & Collect Results                            │
+│     - data = df.collect()                                      │
+│     - Convert to dictionaries: data.to_dicts()                 │
+│     - Result format:                                           │
+│       [                                                        │
+│         {                                                      │
+│           "productVariants.id": "123",                         │
+│           "productVariants.title": "Large / Red",              │
+│           "productVariants.price": 99.99,                      │
+│           "products.title": "Snowboard Pro"                    │
+│         },                                                     │
+│         ...                                                    │
+│       ]                                                        │
+└────────────────────┬────────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 13. Return Result Object                                       │
+│     - Result(                                                  │
+│         query=str(polars_expression),                         │
+│         result=data,                                           │
+│         duration=execution_time,                               │
+│         count=len(data),                                       │
+│         plan=optimized_plan                                     │
+│       )                                                        │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Example Filter Scenarios**:
+
+**Scenario 1: Filter Variants by Price and Product Title**
+```json
+{
+  "entity": "productVariants",
+  "filter": {
+    "combinator": "and",
+    "rules": [
+      {"field": "productVariants.price", "operator": ">", "value": 50},
+      {"field": "products.title", "operator": "contains", "value": "snowboard"}
+    ]
+  },
+  "columns": ["productVariants.id", "productVariants.title", 
+              "productVariants.price", "products.title"]
+}
+```
+
+**Flow**:
+1. Load `productVariants.parquet` (base)
+2. Join `products.parquet` (because `products.title` is referenced)
+3. Apply filter: `(price > 50) & (products.title contains "snowboard")`
+4. Return matching variants with product information
+
+**Scenario 2: Filter Variants by SKU Only**
+```json
+{
+  "entity": "productVariants",
+  "filter": {
+    "field": "productVariants.sku",
+    "operator": "=",
+    "value": "SKU-12345"
+  },
+  "columns": ["productVariants.id", "productVariants.sku", "productVariants.price"]
+}
+```
+
+**Flow**:
+1. Load `productVariants.parquet` (base)
+2. No join needed (only variant fields referenced)
+3. Apply filter: `sku = "SKU-12345"`
+4. Return matching variant
+
+**Key Characteristics**:
+- **Base Entity**: Always starts with `productVariants`
+- **Simple Join Structure**: Only joins to `products` when needed
+- **No Aggregations**: Unlike products entity, no aggregations are performed
+- **No Time-Series**: No time-series filtering for variants
+- **Field Access**: Can access both variant fields (`productVariants.*`) and product fields (`products.*`) when joined
+
 #### 3. Collections (`ParquetCollectionSearchFields`)
 **Base Entity**: `collections`
 
